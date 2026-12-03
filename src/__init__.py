@@ -1,1 +1,1 @@
-"""Painel local de controle preditivo de nível."""
+"""Pacote principal do sistema didático de Controle Preditivo DMC de nível."""

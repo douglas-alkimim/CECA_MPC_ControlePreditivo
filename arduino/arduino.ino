@@ -1,230 +1,128 @@
 /*
-  Painel de controle preditivo de nível, Arduino Mega 2560.
-  Um canal de leitura A0 e um canal de saída PWM 11, USB serial a 115200 baud.
+  Firmware enxuto da planta de nível — Arduino Mega 2560 (ATmega2560).
+  Entrada analógica: A0 (loop 4–20 mA em resistor de 220 Ω -> 0,880 V a 4,400 V).
+  Saída de atuação:  Pino PWM 11 (0 a 255 -> 0 a 10 V nominais no driver).
+  Comunicação USB:   115200 baud, quadros ASCII terminados por '\n'.
 
-  ASCII, quadros com LF (a saída Serial.println usa CRLF):
-    I,0          -> I,0,NIVEL,1,A0,11,2500,0,millis
-    R,seq        -> Y,seq,millis,adc,pwm,watchdog
-    U,seq,pwm    -> OK,seq,U,pwm
-    S,seq        -> OK,seq,S,0
-  ERR,motivo rejeita um quadro. CAN (0x18) cancela uma linha parcial.
-  R aceita a próxima sequência uint16 em ordem. U exige a última leitura válida,
-  por até 750 ms, e a consome. S aceita a última sequência ou a próxima para
-  funcionar também se uma solicitação de leitura se perder. I sincroniza a
-  sessão e não altera a saída.
+  Protocolo determinístico (4 comandos):
+    I,<wd_ms>  -> OK,NIVEL,1,<wd_ms>                 (identifica e ajusta watchdog)
+    R          -> Y,<adc_medio>,<pwm>,<wd>,<falha>   (lê média de 16 amostras de A0)
+    U,<pwm>    -> OK,U,<pwm>                         (aplica PWM 0..255 e arma watchdog)
+    S          -> OK,S,0                             (parada imediata em PWM 0)
 
-  watchdog=1 indica que passaram 2,5 s desde a última atuação válida e o
-  firmware aplicou o código seguro 0. A adequação de PWM 0 ao driver deve
-  ser verificada na bancada com a bomba desconectada.
+  Byte 0x18 (CAN) descarta qualquer linha parcial antes de um comando prioritário.
 */
 
 #include <Arduino.h>
-#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 const uint8_t PINO_ADC = A0;
 const uint8_t PINO_PWM = 11;
 const uint8_t PWM_SEGURO = 0;
-const unsigned long WATCHDOG_MS = 2500;
-const unsigned long LEITURA_VALIDA_MS = 750;
-const unsigned long QUADRO_VALIDO_MS = 250;
+const uint8_t NUM_AMOSTRAS_MEDIA = 16;
 
-char linha[48];
-uint8_t tamanho = 0;
-bool rejeitarLinha = false;
-unsigned long inicioLinha = 0;
+// Limiares elétricos em 10 bits (Vref = 5,0 V, R = 220 Ω):
+// 3,6 mA -> 0,792 V -> ADC ~162 (abaixo disso: fio rompido / sensor desligado)
+// 20,5 mA -> 4,510 V -> ADC ~923 (acima disso: curto / saturação no loop)
+const int ADC_MIN_VALIDO = 162;
+const int ADC_MAX_VALIDO = 923;
 
-bool sessao = false;
-bool leituraDisponivel = false;
-uint16_t sequencia = 0;
-unsigned long instanteLeitura = 0;
+unsigned long watchdogMs = 2500;
+unsigned long ultimaAtuacaoMs = 0;
 uint8_t pwmVigente = PWM_SEGURO;
-unsigned long ultimaAtuacao = 0;
 bool watchdogArmado = false;
-bool watchdogDisparado = false;
+bool watchdogDisparou = false;
 
-void aplicarPWM(uint8_t pwm) {
-  analogWrite(PINO_PWM, pwm);
-  pwmVigente = pwm;
+char bufferLinha[40];
+uint8_t posLinha = 0;
+
+void aplicarPWM(uint8_t codigo) {
+  analogWrite(PINO_PWM, codigo);
+  pwmVigente = codigo;
 }
 
 void verificarWatchdog() {
-  // A subtração unsigned continua válida na virada de millis().
-  if (watchdogArmado && millis() - ultimaAtuacao >= WATCHDOG_MS) {
+  if (watchdogArmado && (millis() - ultimaAtuacaoMs >= watchdogMs)) {
     aplicarPWM(PWM_SEGURO);
     watchdogArmado = false;
-    watchdogDisparado = true;
-    leituraDisponivel = false;
+    watchdogDisparou = true;
   }
 }
 
-void erro(const __FlashStringHelper *motivo) {
-  Serial.print(F("ERR,"));
-  Serial.println(motivo);
+int lerAdcFiltrado() {
+  // Leitura inicial de descarte para estabilizar o capacitor do conversor A/D
+  (void)analogRead(PINO_ADC);
+  long soma = 0;
+  for (uint8_t i = 0; i < NUM_AMOSTRAS_MEDIA; ++i) {
+    soma += analogRead(PINO_ADC);
+    delayMicroseconds(150);
+  }
+  return (int)((soma + (NUM_AMOSTRAS_MEDIA / 2)) / NUM_AMOSTRAS_MEDIA);
 }
 
-bool inteiro(const char *texto, unsigned long maximo, unsigned long &valor) {
-  if (*texto == '\0') {
-    return false;
-  }
-  valor = 0;
-  for (; *texto; ++texto) {
-    if (*texto < '0' || *texto > '9') {
-      return false;
-    }
-    unsigned long digito = *texto - '0';
-    if (valor > maximo / 10 || (valor == maximo / 10 && digito > maximo % 10)) {
-      return false;
-    }
-    valor = valor * 10 + digito;
-  }
+bool lerInteiroPositivo(const char *txt, unsigned long limite, unsigned long &saida) {
+  if (*txt == '\0') return false;
+  char *fim = NULL;
+  unsigned long val = strtoul(txt, &fim, 10);
+  if (*fim != '\0' || val > limite) return false;
+  saida = val;
   return true;
 }
 
-void confirmar(char comando) {
-  Serial.print(F("OK,"));
-  Serial.print(sequencia);
-  Serial.print(',');
-  Serial.print(comando);
-  Serial.print(',');
-  Serial.println(pwmVigente);
-}
-
-void identificar() {
-  sessao = true;
-  sequencia = 0;
-  leituraDisponivel = false;
-  Serial.print(F("I,0,NIVEL,1,A0,"));
-  Serial.print(PINO_PWM);
-  Serial.print(',');
-  Serial.print(WATCHDOG_MS);
-  Serial.print(',');
-  Serial.print(PWM_SEGURO);
-  Serial.print(',');
-  Serial.println(millis());
-}
-
-void medir(uint16_t novaSequencia) {
-  // O ADC amostra com o PWM anterior. Só o U desta leitura pode mudá-lo.
-  int adcBruto = analogRead(PINO_ADC);
-  unsigned long amostradoEm = millis();
-  verificarWatchdog();
-  sequencia = novaSequencia;
-  instanteLeitura = amostradoEm;
-  leituraDisponivel = true;
-  Serial.print(F("Y,"));
-  Serial.print(sequencia);
-  Serial.print(',');
-  Serial.print(instanteLeitura);
-  Serial.print(',');
-  Serial.print(adcBruto);
-  Serial.print(',');
-  Serial.print(pwmVigente);
-  Serial.print(',');
-  Serial.println(watchdogDisparado ? 1 : 0);
-}
-
-void processarLinha() {
-  char *campos[3] = {linha, NULL, NULL};
-  uint8_t numeroCampos = 1;
-  for (char *c = linha; *c; ++c) {
-    if (*c == ',') {
-      if (numeroCampos == 3) {
-        erro(F("CAMPOS"));
-        return;
-      }
-      *c = '\0';
-      campos[numeroCampos++] = c + 1;
-    }
-  }
-  unsigned long valorSequencia;
-  if (numeroCampos < 2 || !inteiro(campos[1], UINT16_MAX, valorSequencia)) {
-    erro(F("SEQUENCIA"));
+void processarComando(char *cmd) {
+  if (strcmp(cmd, "R") == 0) {
+    int adc = lerAdcFiltrado();
+    verificarWatchdog();
+    uint8_t falhaSensor = (adc < ADC_MIN_VALIDO || adc > ADC_MAX_VALIDO) ? 1 : 0;
+    Serial.print(F("Y,"));
+    Serial.print(adc);
+    Serial.print(',');
+    Serial.print(pwmVigente);
+    Serial.print(',');
+    Serial.print(watchdogDisparou ? 1 : 0);
+    Serial.print(',');
+    Serial.println(falhaSensor);
     return;
   }
-  uint16_t recebida = (uint16_t)valorSequencia;
-  if (strcmp(campos[0], "I") == 0 && numeroCampos == 2 && recebida == 0) {
-    identificar();
+
+  if (strcmp(cmd, "S") == 0) {
+    aplicarPWM(PWM_SEGURO);
+    watchdogArmado = false;
+    watchdogDisparou = false;
+    Serial.println(F("OK,S,0"));
     return;
   }
-  if (!sessao) {
-    erro(F("HANDSHAKE"));
+
+  if (strncmp(cmd, "I", 1) == 0 && (cmd[1] == '\0' || cmd[1] == ',')) {
+    unsigned long novoWd = 2500;
+    if (cmd[1] == ',' && !lerInteiroPositivo(cmd + 2, 180000UL, novoWd)) {
+      Serial.println(F("ERR,WATCHDOG"));
+      return;
+    }
+    if (novoWd < 1000UL) novoWd = 1000UL;
+    watchdogMs = novoWd;
+    Serial.print(F("OK,NIVEL,1,"));
+    Serial.println(watchdogMs);
     return;
   }
-  uint16_t proxima = (uint16_t)(sequencia + 1);
-  if (strcmp(campos[0], "R") == 0 && numeroCampos == 2) {
-    if (recebida != proxima) {
-      erro(F("SEQUENCIA"));
-      return;
-    }
-    medir(recebida);
-  } else if (strcmp(campos[0], "U") == 0 && numeroCampos == 3) {
-    unsigned long pwm;
-    if (!inteiro(campos[2], UINT8_MAX, pwm)) {
-      erro(F("PWM"));
-      return;
-    }
-    if (!leituraDisponivel || recebida != sequencia) {
-      erro(F("SEQUENCIA"));
-      return;
-    }
-    leituraDisponivel = false;
-    if (millis() - instanteLeitura >= LEITURA_VALIDA_MS) {
-      erro(F("LEITURA_VENCIDA"));
+
+  if (strncmp(cmd, "U,", 2) == 0) {
+    unsigned long pwm = 0;
+    if (!lerInteiroPositivo(cmd + 2, 255UL, pwm)) {
+      Serial.println(F("ERR,PWM"));
       return;
     }
     aplicarPWM((uint8_t)pwm);
-    ultimaAtuacao = millis();
+    ultimaAtuacaoMs = millis();
     watchdogArmado = true;
-    watchdogDisparado = false;
-    confirmar('U');
-  } else if (strcmp(campos[0], "S") == 0 && numeroCampos == 2) {
-    if (recebida != sequencia && recebida != proxima) {
-      erro(F("SEQUENCIA"));
-      return;
-    }
-    sequencia = recebida;
-    aplicarPWM(PWM_SEGURO);
-    watchdogArmado = false;
-    watchdogDisparado = false;
-    leituraDisponivel = false;
-    confirmar('S');
-  } else {
-    erro(F("COMANDO"));
+    watchdogDisparou = false;
+    Serial.print(F("OK,U,"));
+    Serial.println(pwmVigente);
+    return;
   }
-}
 
-void receberByte(char c) {
-  if (c == '\x18') {
-    tamanho = 0;
-    rejeitarLinha = false;
-    return;
-  }
-  if (c == '\n') {
-    if (rejeitarLinha) {
-      erro(F("QUADRO_INVALIDO"));
-    } else if (tamanho > 0) {
-      if (linha[tamanho - 1] == '\r') {
-        --tamanho;
-      }
-      linha[tamanho] = '\0';
-      processarLinha();
-    }
-    tamanho = 0;
-    rejeitarLinha = false;
-    return;
-  }
-  if (rejeitarLinha) {
-    return;
-  }
-  if (tamanho == 0) {
-    inicioLinha = millis();
-  }
-  if (tamanho >= sizeof(linha) - 1 || (c != '\r' && (c < ' ' || c > '~'))) {
-    rejeitarLinha = true;
-    return;
-  }
-  linha[tamanho++] = c;
+  Serial.println(F("ERR,COMANDO"));
 }
 
 void setup() {
@@ -236,12 +134,24 @@ void setup() {
 
 void loop() {
   verificarWatchdog();
-  // O parser trabalha byte a byte para nunca esperar por uma linha incompleta.
   while (Serial.available() > 0) {
     verificarWatchdog();
-    if (tamanho > 0 && millis() - inicioLinha >= QUADRO_VALIDO_MS) {
-      rejeitarLinha = true;
+    char c = (char)Serial.read();
+    if (c == '\x18') {
+      posLinha = 0;
+      continue;
     }
-    receberByte((char)Serial.read());
+    if (c == '\r') continue;
+    if (c == '\n') {
+      if (posLinha > 0) {
+        bufferLinha[posLinha] = '\0';
+        processarComando(bufferLinha);
+        posLinha = 0;
+      }
+      continue;
+    }
+    if (posLinha < sizeof(bufferLinha) - 1 && c >= ' ' && c <= '~') {
+      bufferLinha[posLinha++] = c;
+    }
   }
 }

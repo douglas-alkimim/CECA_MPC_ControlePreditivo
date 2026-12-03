@@ -1,0 +1,488 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Controle Preditivo DMC — Planta de Nível</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/graficos.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <!-- Banner fixo caso o servidor local caia -->
+  <div id="offline-banner" class="offline-banner" role="alert" hidden>
+    <span>Servidor local sem comunicação. Tentando reconectar automaticamente…</span>
+  </div>
+
+  <!-- Cabeçalho fixo: Estado dominante, gatilhos de modais e Parada de Emergência -->
+  <header class="topbar" id="topbar" data-op-state="disconnected">
+    <div class="topbar-inner">
+      <div class="brand">
+        <svg class="brand-icon" width="34" height="34" viewBox="0 0 34 34" aria-hidden="true">
+          <path d="M6 11V26H28V11M6 17c4-2 7-2 11 0s7 2 11 0M17 4v7m-3-3 3 3 3-3"/>
+        </svg>
+        <div>
+          <h1>Controle Preditivo DMC</h1>
+          <p class="brand-subtitle" id="header-source">Planta de nível · desconectada</p>
+        </div>
+        <span id="state-chip" class="state-chip" data-state="disconnected">
+          <span class="state-dot" aria-hidden="true"></span>
+          <span id="state-chip-text">Desconectada</span>
+        </span>
+      </div>
+
+      <nav class="modal-triggers" aria-label="Configurações e diagnósticos">
+        <button id="open-connection-modal" class="button ghost" type="button">Conexão</button>
+        <button id="open-dmc-modal" class="button ghost" type="button">Parâmetros DMC</button>
+        <button id="open-limits-modal" class="button ghost" type="button">Limites</button>
+        <button id="open-events-modal" class="button ghost" type="button">
+          Eventos
+          <span id="events-badge" class="badge" hidden>0</span>
+        </button>
+      </nav>
+
+      <div class="emergency-cluster">
+        <div class="confirmed-pill" title="Última atuação confirmada pela placa ou simulador">
+          <span class="confirmed-label">Confirmado</span>
+          <strong id="header-confirmed">— V · PWM —</strong>
+        </div>
+        <button id="stop-button" class="button danger" type="button" disabled>
+          <span class="stop-icon" aria-hidden="true"></span>
+          Parar atuação
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Barra enxuta de operação: APENAS os 2 toggles e o campo contextual u / SP -->
+    <section class="command-bar panel" aria-label="Comandos principais de operação">
+      <div class="toggle-group">
+        <span class="control-label" id="loop-toggle-label">Modo da malha</span>
+        <div class="segmented" role="group" aria-labelledby="loop-toggle-label">
+          <button id="toggle-open-loop" class="seg-btn active" type="button" aria-pressed="true" disabled>
+            Malha Aberta
+          </button>
+          <button id="toggle-closed-loop" class="seg-btn" type="button" aria-pressed="false" disabled>
+            Malha Fechada
+          </button>
+        </div>
+      </div>
+
+      <div class="toggle-group">
+        <div class="label-with-hint">
+          <span class="control-label" id="dmc-toggle-label">Controlador DMC</span>
+          <small id="dmc-lock-hint" class="lock-hint">Editável em malha aberta</small>
+        </div>
+        <div class="segmented" role="group" aria-labelledby="dmc-toggle-label">
+          <button id="toggle-dmc-unconstrained" class="seg-btn active" type="button" aria-pressed="true">
+            DMC Irrestrito
+          </button>
+          <button id="toggle-dmc-constrained" class="seg-btn" type="button" aria-pressed="false">
+            DMC Restrito
+          </button>
+        </div>
+      </div>
+
+      <!-- Campo contextual único: Comando Manual (em malha aberta) OU Setpoint (em malha fechada) -->
+      <div class="contextual-slot">
+        <form id="manual-form" class="inline-form">
+          <div class="field">
+            <div class="label-with-hint">
+              <label for="manual-input" class="control-label">Sinal de controle u (V)</label>
+              <small class="range-hint">0,00 a 10,00 V</small>
+            </div>
+            <div class="input-action">
+              <input id="manual-input" type="number" min="0" max="10" step="any" placeholder="7.00" required disabled>
+              <button id="manual-submit" class="button primary" type="submit" disabled>Aplicar u</button>
+            </div>
+          </div>
+        </form>
+
+        <form id="setpoint-form" class="inline-form" hidden>
+          <div class="field">
+            <div class="label-with-hint">
+              <label for="setpoint-input" class="control-label">Referência SP (mA)</label>
+              <small id="sp-range-hint" class="range-hint">4,00 a 20,00 mA (0,88 a 4,40 V)</small>
+            </div>
+            <div class="input-action">
+              <input id="setpoint-input" type="number" min="4" max="20" step="any" placeholder="13.20" required disabled>
+              <button id="setpoint-submit" class="button primary" type="submit" disabled>Aplicar SP</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </section>
+
+    <!-- Indicadores em tempo real (incluindo destaque explícito para a folga ξ) -->
+    <section class="metrics-strip" aria-label="Indicadores em tempo real">
+      <article class="metric-card">
+        <span class="metric-title">Nível medido (PV)</span>
+        <strong class="metric-value teal"><span id="metric-pv">—</span> <small>mA</small></strong>
+        <span class="metric-sub" id="metric-age">Amostra: —</span>
+      </article>
+
+      <article class="metric-card">
+        <span class="metric-title">Referência (SP)</span>
+        <strong class="metric-value orange"><span id="metric-sp">—</span> <small>mA</small></strong>
+        <span class="metric-sub" id="metric-error">Erro (SP − PV): —</span>
+      </article>
+
+      <article class="metric-card">
+        <span class="metric-title">Sinal aplicado (u)</span>
+        <strong class="metric-value blue"><span id="metric-u">—</span> <small>V</small></strong>
+        <span class="metric-sub" id="metric-pwm">PWM — · Δu —</span>
+      </article>
+
+      <article class="metric-card slack-card" id="slack-card" data-active="false">
+        <span class="metric-title">Folga suave (ξ)</span>
+        <strong class="metric-value slack"><span id="metric-xi">—</span> <small id="metric-xi-unit">mA</small></strong>
+        <span class="metric-sub" id="metric-xi-bounds">Limites y ± ξ: inativo</span>
+      </article>
+
+      <article class="metric-card">
+        <span class="metric-title">Otimizador / Ciclo</span>
+        <strong class="metric-value" id="metric-solver">—</strong>
+        <span class="metric-sub" id="metric-calc">Cálculo: — · N=40, Nu=3</span>
+      </article>
+    </section>
+
+    <!-- Gráficos SVG interativos com crosshair, predição futura e limites originais + ξ -->
+    <section class="chart-grid" aria-label="Gráficos temporais de controle preditivo">
+      <article class="panel chart-panel">
+        <header class="chart-header">
+          <div>
+            <h2>Saída Controlada — Nível (y)</h2>
+            <p>Medição PV, referência SP, horizonte previsto ŷ e envelope de limites com folga ξ</p>
+          </div>
+        </header>
+        <div class="chart-wrap">
+          <svg id="level-chart" class="chart" role="img" aria-label="Gráfico temporal de PV, SP, predição e limites de saída"></svg>
+          <div id="level-tooltip" class="chart-tooltip" hidden></div>
+          <p id="level-empty" class="chart-empty">Sem amostras — abra o botão «Conexão» no topo para iniciar.</p>
+        </div>
+        <ul class="legend" aria-label="Legenda do gráfico de nível">
+          <li><span class="swatch pv"></span>PV medida</li>
+          <li><span class="swatch sp"></span>Referência SP</li>
+          <li id="pred-legend" hidden><span class="swatch pred"></span>Predição futura ŷ(k+j)</li>
+          <li id="y-limit-legend" hidden><span class="swatch limit-y"></span>Limite original de y</li>
+          <li id="y-slack-legend" hidden><span class="swatch limit-xi"></span>Limite expandido (y ± ξ)</li>
+        </ul>
+      </article>
+
+      <article class="panel chart-panel">
+        <header class="chart-header">
+          <div>
+            <h2>Variável Manipulada — Atuação (u e Δu)</h2>
+            <p>Tensão nominal confirmada via PWM e incrementos aplicados por amostra</p>
+          </div>
+        </header>
+        <div class="chart-wrap">
+          <svg id="command-chart" class="chart" role="img" aria-label="Gráfico temporal do comando u e variação Δu"></svg>
+          <div id="command-tooltip" class="chart-tooltip" hidden></div>
+          <p id="command-empty" class="chart-empty">Aguardando conexão para exibir o sinal de atuação.</p>
+        </div>
+        <ul class="legend" aria-label="Legenda do gráfico de atuação">
+          <li><span class="swatch voltage"></span>Comando u (V)</li>
+          <li id="u-limit-legend" hidden><span class="swatch limit-u"></span>Limite de u</li>
+          <li id="du-trace-legend" hidden><span class="swatch delta"></span>Incremento Δu (V/amostra)</li>
+          <li id="du-limit-legend" hidden><span class="swatch limit-du"></span>Limite de Δu</li>
+        </ul>
+      </article>
+    </section>
+
+    <!-- Faixa discreta do último evento -->
+    <div class="event-strip" id="event-strip" data-severity="info">
+      <span class="event-indicator" aria-hidden="true"></span>
+      <div class="event-copy">
+        <strong>Último evento:</strong>
+        <span id="event-message" aria-live="polite">Abra «Conexão» no cabeçalho para iniciar em Simulação ou Arduino.</span>
+      </div>
+      <code id="event-code" hidden></code>
+    </div>
+    <p id="log-error" class="notice" role="status" hidden></p>
+  </main>
+
+  <!-- ==================== MODAL 1: CONEXÃO ==================== -->
+  <dialog id="modal-connection" class="modal" aria-labelledby="modal-conn-title">
+    <div class="modal-box">
+      <header class="modal-header">
+        <div>
+          <h2 id="modal-conn-title">Conexão com a Planta</h2>
+          <p>Escolha o simulador digital ou a bancada física com Arduino Mega 2560.</p>
+        </div>
+        <button class="modal-close" type="button" data-close-modal aria-label="Fechar modal">✕</button>
+      </header>
+
+      <div class="modal-body">
+        <div class="field">
+          <label for="conn-source">Origem dos dados</label>
+          <select id="conn-source">
+            <option value="simulacao">Simulação (planta discreta local)</option>
+            <option value="arduino">Arduino Mega 2560 (porta serial USB)</option>
+          </select>
+        </div>
+
+        <div id="arduino-port-box" class="arduino-box" hidden>
+          <div class="field">
+            <label for="conn-port-select">Porta serial detectada</label>
+            <div class="input-action">
+              <select id="conn-port-select">
+                <option value="">Buscando portas USB…</option>
+              </select>
+              <button id="refresh-ports" class="button secondary" type="button">Atualizar</button>
+            </div>
+          </div>
+          <div id="manual-port-field" class="field" hidden>
+            <label for="conn-port">Digitar porta manualmente</label>
+            <input id="conn-port" type="text" placeholder="Ex.: COM5" autocomplete="off" spellcheck="false">
+          </div>
+          <small id="ports-detected-hint" class="field-hint">Selecione o Arduino conectado ou clique em «Atualizar».</small>
+        </div>
+
+        <div class="modal-status-card">
+          <div><span>Estado atual:</span> <strong id="modal-conn-status">Desconectada</strong></div>
+          <div><span>Protocolo / Baud:</span> <strong id="modal-conn-proto">—</strong></div>
+        </div>
+      </div>
+
+      <footer class="modal-footer">
+        <button id="btn-disconnect" class="button secondary" type="button" disabled>Desconectar</button>
+        <button id="btn-connect" class="button primary" type="button">Iniciar simulação</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <!-- ==================== MODAL 2: PARÂMETROS DMC E PLANTA ==================== -->
+  <dialog id="modal-dmc" class="modal modal-wide" aria-labelledby="modal-dmc-title">
+    <form id="dmc-params-form" class="modal-box" novalidate>
+      <header class="modal-header">
+        <div>
+          <h2 id="modal-dmc-title">Parâmetros do Controlador DMC e da Planta</h2>
+          <p id="dmc-modal-lock-msg">Editáveis enquanto a malha estiver aberta.</p>
+        </div>
+        <button class="modal-close" type="button" data-close-modal aria-label="Fechar modal">✕</button>
+      </header>
+
+      <div class="modal-body two-columns">
+        <fieldset id="dmc-tuning-fieldset" class="modal-section">
+          <legend>Sintonia do DMC</legend>
+          <div class="field">
+            <label for="param-n">Horizonte de predição N (amostras)</label>
+            <input id="param-n" type="number" min="1" max="200" step="1" required>
+            <small class="field-hint">Padrão da bancada: 40 amostras</small>
+          </div>
+          <div class="field">
+            <label for="param-nu">Horizonte de controle Nu (movimentos)</label>
+            <input id="param-nu" type="number" min="1" max="50" step="1" required>
+            <small class="field-hint">Padrão da bancada: 3 movimentos (Nu ≤ N)</small>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label for="param-q">Peso do erro Q</label>
+              <input id="param-q" type="number" min="0.0001" step="any" required>
+              <small class="field-hint">Padrão: 1,0</small>
+            </div>
+            <div class="field">
+              <label for="param-r">Peso de Δu (R)</label>
+              <input id="param-r" type="number" min="0.0001" step="any" required>
+              <small class="field-hint">Padrão: 1,0</small>
+            </div>
+          </div>
+          <div class="field">
+            <label for="param-alpha">Filtro de referência α (0 a 0,99)</label>
+            <input id="param-alpha" type="number" min="0" max="0.999" step="any" required>
+            <small class="field-hint">Padrão: 0,6 — suaviza degraus em w(k+j)</small>
+          </div>
+        </fieldset>
+
+        <fieldset id="plant-model-fieldset" class="modal-section">
+          <legend>Dados Físicos da Planta — G(s) = K / (τs + 1)</legend>
+          <div class="field-row">
+            <div class="field">
+              <label for="plant-k">Ganho K (mA/V)</label>
+              <input id="plant-k" type="number" min="0.0001" step="any" required>
+              <small class="field-hint">Padrão: 1,3688 mA/V</small>
+            </div>
+            <div class="field">
+              <label for="plant-tau">Constante τ (s)</label>
+              <input id="plant-tau" type="number" min="0.01" step="any" required>
+              <small class="field-hint">Padrão: 56,2 s</small>
+            </div>
+          </div>
+          <div class="field">
+            <label for="plant-ts">Período de amostragem Ts (s)</label>
+            <input id="plant-ts" type="number" min="0.05" max="60" step="any" required>
+            <small class="field-hint">Padrão: 1,0 s</small>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label for="plant-ueq">Equilíbrio u_eq (V)</label>
+              <input id="plant-ueq" type="number" min="0" max="10" step="any" required>
+              <small class="field-hint">Padrão: 7,0 V</small>
+            </div>
+            <div class="field">
+              <label for="plant-yeq">Equilíbrio y_eq (mA)</label>
+              <input id="plant-yeq" type="number" min="4" max="20" step="any" required>
+              <small class="field-hint">Padrão: 13,2 mA (loop 4–20 mA)</small>
+            </div>
+          </div>
+          <div class="discrete-preview" id="discrete-preview">
+            Discretização ZOH resultante: <code>a = —</code> · <code>b = — mA/V</code>
+          </div>
+        </fieldset>
+      </div>
+
+      <p id="dmc-form-error" class="form-error" hidden></p>
+
+      <footer class="modal-footer">
+        <button id="btn-restore-dmc" class="button secondary" type="button">Restaurar padrão da bancada</button>
+        <button id="btn-save-dmc" class="button primary" type="submit">Salvar parâmetros</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- ==================== MODAL 3: LIMITES DO DMC RESTRITO ==================== -->
+  <dialog id="modal-limits" class="modal" aria-labelledby="modal-limits-title">
+    <form id="limits-form" class="modal-box" novalidate>
+      <header class="modal-header">
+        <div>
+          <h2 id="modal-limits-title">Limites do DMC Restrito (QP)</h2>
+          <p id="limits-modal-lock-msg">Limites rígidos no atuador (u, Δu) e limite suave com folga ξ ≥ 0 na saída (y).</p>
+        </div>
+        <button class="modal-close" type="button" data-close-modal aria-label="Fechar modal">✕</button>
+      </header>
+
+      <fieldset id="limits-fieldset" class="modal-body">
+        <div class="limit-group">
+          <label class="checkbox-title">
+            <input id="lim-u-active" type="checkbox">
+            <span>Sinal de controle u (V) — restrição rígida</span>
+          </label>
+          <div class="field-row">
+            <div class="field">
+              <label for="lim-u-min">Mínimo (V)</label>
+              <input id="lim-u-min" type="number" step="any" required>
+            </div>
+            <div class="field">
+              <label for="lim-u-max">Máximo (V)</label>
+              <input id="lim-u-max" type="number" step="any" required>
+            </div>
+          </div>
+        </div>
+
+        <div class="limit-group">
+          <label class="checkbox-title">
+            <input id="lim-du-active" type="checkbox">
+            <span>Taxa de variação Δu (V/amostra) — restrição rígida</span>
+          </label>
+          <div class="field-row">
+            <div class="field">
+              <label for="lim-du-min">Mínimo (V/amostra)</label>
+              <input id="lim-du-min" type="number" step="any" required>
+            </div>
+            <div class="field">
+              <label for="lim-du-max">Máximo (V/amostra)</label>
+              <input id="lim-du-max" type="number" step="any" required>
+            </div>
+          </div>
+        </div>
+
+        <div class="limit-group soft-group">
+          <label class="checkbox-title">
+            <input id="lim-y-active" type="checkbox">
+            <span>Saída prevista y (mA) — restrição suave (soft constraint com folga ξ)</span>
+          </label>
+          <div class="field-row">
+            <div class="field">
+              <label for="lim-y-min">Mínimo y_min (mA)</label>
+              <input id="lim-y-min" type="number" step="any" required>
+            </div>
+            <div class="field">
+              <label for="lim-y-max">Máximo y_max (mA)</label>
+              <input id="lim-y-max" type="number" step="any" required>
+            </div>
+          </div>
+          <div class="field">
+            <label for="lim-y-penalty">Penalidade ρ da folga ξ — custo exato ρ·(ξ + ξ²)</label>
+            <input id="lim-y-penalty" type="number" min="0.0001" step="any" required>
+            <small class="field-hint">Padrão: 1000 — mantém ξ = 0 sempre que possível e relaxa y_min − ξ ≤ ŷ ≤ y_max + ξ se inevitável.</small>
+          </div>
+        </div>
+      </fieldset>
+
+      <p id="limits-form-error" class="form-error" hidden></p>
+
+      <footer class="modal-footer">
+        <button id="btn-restore-limits" class="button secondary" type="button">Restaurar padrão</button>
+        <button id="btn-save-limits" class="button primary" type="submit">Salvar limites</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- ==================== MODAL 4: EVENTOS E SESSÃO ==================== -->
+  <dialog id="modal-events" class="modal modal-wide" aria-labelledby="modal-events-title">
+    <div class="modal-box">
+      <header class="modal-header">
+        <div>
+          <h2 id="modal-events-title">Histórico de Eventos e Dados da Sessão</h2>
+          <p>Auditoria em tempo real e exportação dos arquivos de telemetria.</p>
+        </div>
+        <button class="modal-close" type="button" data-close-modal aria-label="Fechar modal">✕</button>
+      </header>
+
+      <div class="modal-body">
+        <dl class="session-grid">
+          <div><dt>ID da execução</dt><dd id="session-id">—</dd></div>
+          <div><dt>ADC bruto / Seq.</dt><dd id="session-adc-seq">—</dd></div>
+          <div class="full-span"><dt>Pasta de logs</dt><dd id="session-path">—</dd></div>
+        </dl>
+
+        <div class="download-row">
+          <a id="dl-csv" class="button secondary" href="/api/sessao/telemetria.csv" download>Baixar telemetria.csv</a>
+          <a id="dl-jsonl" class="button secondary" href="/api/sessao/eventos.jsonl" download>Baixar eventos.jsonl</a>
+          <a id="dl-config" class="button secondary" href="/api/sessao/config.json" download>Baixar config.json</a>
+        </div>
+
+        <div class="events-header">
+          <h3>Eventos registrados nesta sessão</h3>
+          <select id="events-filter" aria-label="Filtrar eventos por severidade">
+            <option value="todos">Todas as severidades</option>
+            <option value="alertas">Somente avisos e erros</option>
+          </select>
+        </div>
+        <ul id="events-list" class="events-list" aria-live="polite"></ul>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- ==================== MODAL 5: CONFIRMAÇÃO DE MALHA FECHADA ==================== -->
+  <dialog id="modal-confirm-close" class="modal modal-compact" aria-labelledby="confirm-close-title">
+    <div class="modal-box">
+      <header class="modal-header">
+        <div>
+          <h2 id="confirm-close-title">Iniciar Controle em Malha Fechada?</h2>
+          <p>O Setpoint inicial igualará a medição atual para transferência suave.</p>
+        </div>
+        <button class="modal-close" type="button" data-close-modal aria-label="Cancelar">✕</button>
+      </header>
+      <div class="modal-body">
+        <dl class="confirm-summary">
+          <div><dt>Controlador selecionado</dt><dd id="confirm-ctrl">—</dd></div>
+          <div><dt>Setpoint inicial (= PV)</dt><dd id="confirm-sp">—</dd></div>
+          <div><dt>Comando u atual</dt><dd id="confirm-u">—</dd></div>
+          <div><dt>Restrições ativas</dt><dd id="confirm-limits">—</dd></div>
+        </dl>
+      </div>
+      <footer class="modal-footer">
+        <button class="button secondary" type="button" data-close-modal>Cancelar</button>
+        <button id="btn-confirm-close-loop" class="button primary" type="button">Fechar malha agora</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <!-- Contêiner fixo de notificações Toast -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+</body>
+</html>
